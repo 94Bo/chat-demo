@@ -8,14 +8,17 @@ import {
   IconLightOutline16,
   IconLoadingOutline16,
   IconSettingsOutline16,
+  IconThinkOutline14,
   IconUploadOutline14,
 } from '../base/icons.js'
 import {
   BackupError,
   clearHistory,
-  exportHistory,
-  importHistory,
 } from '../../services/chat/backup.js'
+import {
+  exportSyncArchive,
+  importSyncArchive,
+} from '../../services/chat/archive.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { useChatStore } from '../../services/chat/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
@@ -34,11 +37,12 @@ import { Modal } from '../base/Modal.js'
 import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
 import { ApiKeyConfirm, ApiKeyField, useApiKeyEditor } from './ApiKeyField.js'
+import { GenerationSettings } from './GenerationSettings.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import styles from './Settings.module.css'
 
 /**
- * 设置弹窗：分「通用设置」（主题、语言、朗读音色、位置）与「数据管理」（API Key、导入、导出、删除）。
+ * 设置弹窗：分「通用设置」（主题、语言、朗读音色、位置）、「模型与推理」与「数据管理」（API Key、导入、导出、删除）。
  * 桌面端为居中弹窗、左侧导航；移动端为底部弹层、导航横排在内容上方
  */
 export const SettingsDialog = () => {
@@ -52,6 +56,11 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
     value: 'general',
     label: 'settingDialogAsideGeneralOptionLabel',
     icon: <IconSettingsOutline16 />,
+  },
+  {
+    value: 'model',
+    label: 'settingDialogAsideModelOptionLabel',
+    icon: <IconThinkOutline14 />,
   },
   { value: 'data', label: 'settingDialogAsideDataOptionLabel', icon: <IconDataOutline16 /> },
 ]
@@ -107,6 +116,8 @@ const SettingsContent = ({
               <TtsVoiceSetting />
               <LocationSetting />
             </>
+          ) : section === 'model' ? (
+            <GenerationSettings />
           ) : (
             <>
               <ApiKeyField editor={apiKeyEditor} />
@@ -458,7 +469,8 @@ const useHistoryImport = () => {
     setProgress({ processed: 0 })
     setStatus(null)
     try {
-      const count = await importHistory(file, (processed, total) =>
+      // 统一走同步归档导入器：同时兼容原版 ZIP 与带 _app/ 的扩展 ZIP
+      const count = await importSyncArchive(file, (processed, total) =>
         setProgress({ processed, total })
       )
       setStatus({ key: count === 1 ? 'historyImportedOne' : 'historyImported', params: { count } })
@@ -563,18 +575,22 @@ const ImportHistory = ({
   )
 }
 
-/** 将全部会话及图片导出为 ZIP 文件并下载 */
+/**
+ * 将全部会话及图片导出为 ZIP 文件并下载。
+ * 单一入口，用「原版兼容」复选框区分两种格式：勾选=原版兼容，不勾选=扩展包。
+ */
 const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   const t = useTranslate()
   const empty = useChatStore((state) => state.sessions.length === 0)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<Status>(null)
+  const [originalCompatible, setOriginalCompatible] = useState(false)
 
   const onExport = async () => {
     setBusy(true)
     setStatus(null)
     try {
-      const { name, blob } = await exportHistory()
+      const { name, blob } = await exportSyncArchive(originalCompatible ? 'compat' : 'extended')
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -591,19 +607,30 @@ const ExportHistory = ({ disabled }: { disabled: boolean }) => {
   return (
     <SettingCell
       label={t('exportAllLabel')}
-      description={t('historyExportDescription')}
+      description={originalCompatible ? t('settingsExportCompatHint') : t('historyExportDescription')}
       status={status}
       action={
-        <Button
-          variant="outlined"
-          size="m"
-          className={styles.cellButton}
-          disabled={disabled || busy || empty}
-          onClick={() => void onExport()}
-        >
-          <IconDownloadOutline16 />
-          {t('exportAllDownload')}
-        </Button>
+        <div className={styles.exportActions}>
+          <label className={styles.checkboxRow}>
+            <input
+              type="checkbox"
+              checked={originalCompatible}
+              disabled={disabled || busy}
+              onChange={(event) => setOriginalCompatible(event.target.checked)}
+            />
+            {t('settingsExportOriginalCompatible')}
+          </label>
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
+            disabled={disabled || busy || empty}
+            onClick={() => void onExport()}
+          >
+            <IconDownloadOutline16 />
+            {t('exportAllDownload')}
+          </Button>
+        </div>
       }
     />
   )

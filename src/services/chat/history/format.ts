@@ -162,14 +162,14 @@ export type FileEntry = {
   file_size: number
   token_usage: number | null
   inserted_at: Iso8601Utc
-  /** 图片导出成功时为 ZIP 条目名，否则为 null；条目也可能不存在 */
+  /** 附件原件导出成功时为 ZIP 条目名，否则为 null；条目也可能不存在 */
   export_path: string | null
   is_image: boolean
   width: number | null
   height: number | null
 }
 
-/** 非图片文件只有元数据，本体不在产物里 */
+/** 只有元数据、没有原件的附件 export_path 为 null */
 export type FileFragment = { type: 'FILE'; files: FileEntry[] }
 
 export type ImageSearchStatus = SearchStatus

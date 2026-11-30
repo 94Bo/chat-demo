@@ -18,10 +18,13 @@ export type ImportProgressCallback = (processed: number, total: number) => void
 
 const fileOwner = (path: string) => /^chat_sessions\/([^/]+)_files\//.exec(path)?.[1]
 
-/** 从原件字节补充图片 MIME；无法识别时为空字符串，图片身份仍由归档的 is_image 决定。 */
-const imageType = (bytes: Uint8Array): string => {
+/** 从原件字节补充 MIME（图片与 PDF）；无法识别时为空字符串，身份仍由归档的 is_image 决定。 */
+const originalType = (bytes: Uint8Array): string => {
   const startsWith = (...prefix: number[]) => prefix.every((byte, index) => bytes[index] === byte)
   const header = new TextDecoder('ascii').decode(bytes.subarray(0, 12))
+  if (header.startsWith('%PDF')) {
+    return 'application/pdf'
+  }
   if (startsWith(0xff, 0xd8, 0xff)) {
     return 'image/jpeg'
   }
@@ -83,8 +86,8 @@ export const checkArchiveFormat = async (file: File): Promise<void> => {
 }
 
 /**
- * 按会话读取 JSON 和对应文件，保留归档物理顺序的格式校验。
- * 也支持会话与图片交错排列、index 位于末尾的条目顺序。
+ * 按会话读取 JSON 和对应附件原件，保留归档物理顺序的格式校验。
+ * 也支持会话与附件交错排列、index 位于末尾的条目顺序。
  * 写入导入暂存存储；调用方负责先清空暂存，成功后替换正式数据，失败时清理暂存。
  */
 export const importArchive = async (
@@ -95,9 +98,10 @@ export const importArchive = async (
     fail('backupUnrecognized')
   }
   const imported = new Set<string>()
-  const firstImageOffset = new Map<string, number>()
+  const firstOriginalOffset = new Map<string, number>()
+  /** 已保存的原件：文件 ID → MIME。同一原件出现在多个会话目录时只保存一次。 */
   const fileSessions = new Map<string, Set<string>>()
-  // 同一图片可能出现在多个会话目录，待写入的原件也参与去重。
+  // 同一原件可能出现在多个会话目录，待写入的原件也参与去重。
   const stored = new Map<string, string>()
   let manifest = false
   let index: SessionIndexEntry[] | undefined
@@ -133,18 +137,19 @@ export const importArchive = async (
     imageBatch = []
     imageBatchBytes = 0
   }
-  const saveImage = async (entry: ArchiveEntry, id: string) => {
-    if (entry.offset >= (firstImageOffset.get(id) ?? Infinity)) {
+  const saveOriginal = async (entry: ArchiveEntry, id: string) => {
+    if (entry.offset >= (firstOriginalOffset.get(id) ?? Infinity)) {
       await skipEntry(entry)
       return
     }
     if (imageBatchBytes + entry.size > maxImageBatchBytes) {
       await flushImages()
     }
-    const blob = await readEntry(entry, imageType)
+    // 用扩展包的 MIME 嗅探器（图片 + PDF），不能沿用 main 的纯图片探测器。
+    const blob = await readEntry(entry, originalType)
     imageBatch.push({ id, blob })
     imageBatchBytes += blob.size
-    firstImageOffset.set(id, entry.offset)
+    firstOriginalOffset.set(id, entry.offset)
     stored.set(id, blob.type)
     if (imageBatch.length >= maxImageBatchCount || imageBatchBytes >= maxImageBatchBytes) {
       await flushImages()
@@ -187,9 +192,10 @@ export const importArchive = async (
         }
         imported.add(sessionId)
         currentSessionId = sessionId
+        // 图片与文档都可能带原件，一律按 export_path 匹配后保存。
         for (const fileEntry of filesBySession.get(sessionId) ?? []) {
-          const id = local.images.get(fileEntry.path)
-          await (id === undefined ? skipEntry(fileEntry) : saveImage(fileEntry, id))
+          const id = local.attachments.get(fileEntry.path)
+          await (id === undefined ? skipEntry(fileEntry) : saveOriginal(fileEntry, id))
         }
         for (const message of local.session.messages) {
           if (message.role !== 'user') {

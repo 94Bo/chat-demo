@@ -181,7 +181,7 @@ export const addStagingSessions = async (sessions: Session[]): Promise<void> => 
 export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
   putFiles('filesStaging', files)
 
-/** 回填 MIME，保留归档中的 isImage 标识。 */
+/** 附件原件位于会话 JSON 之后；全部读完后回填具体 MIME，保留归档给出的 isImage 标识。 */
 export const updateStagingFileTypes = async (
   types: ReadonlyMap<string, string>,
   sessionIds: ReadonlySet<string>
@@ -263,6 +263,120 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
   await Promise.all([move('sessionsStaging', 'sessions'), move('filesStaging', 'files'), tx.done])
   // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
   return summaries
+}
+
+/**
+ * 导入完成后把暂存内容合并进正式数据：同 id 会话以 updatedAt 较新者为准，
+ * 文件按 id 补齐；不清空现有会话与附件，实现多次 ZIP 导入累积合并。
+ * 同一事务中完成，失败整体回滚，正式数据不变。
+ */
+export const mergeStaging = async (): Promise<SessionSummary[]> => {
+  const imported: SessionSummary[] = []
+  const tx = (await getDB()).transaction(
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
+    'readwrite'
+  )
+  try {
+    const sessions = tx.objectStore('sessions')
+    const summaries = tx.objectStore('sessionSummaries')
+    for (
+      let cursor = await tx.objectStore('sessionsStaging').openCursor();
+      cursor;
+      cursor = await cursor.continue()
+    ) {
+      const incoming = cursor.value as Session
+      const existing = await sessions.get(incoming.id)
+      // 同 id 时保留较新的会话，避免旧包覆盖本地更新。
+      if (existing && (existing.updatedAt ?? 0) > (incoming.updatedAt ?? 0)) {
+        continue
+      }
+      await sessions.put(incoming)
+      const summary = storedSummary(incoming)
+      await summaries.put(summary)
+      imported.push(toSessionSummary(summary))
+    }
+    const files = tx.objectStore('files')
+    for (
+      let cursor = await tx.objectStore('filesStaging').openCursor();
+      cursor;
+      cursor = await cursor.continue()
+    ) {
+      const incoming = cursor.value as StoredFile
+      const existing = await files.get(incoming.id)
+      // 文件原件按 id 去重；已存在时保留，避免覆盖正在使用的内容。
+      if (!existing) {
+        await files.put(incoming)
+      }
+    }
+    await tx.objectStore('sessionsStaging').clear()
+    await tx.objectStore('filesStaging').clear()
+    await tx.done
+  } catch (error) {
+    abortTransaction(tx)
+    throw error
+  }
+  return imported
+}
+
+export type LocalSearchHit = {
+  id: string
+  title: string
+  updatedAt: number
+  /** 命中的正文片段；标题命中但正文未命中时为空 */
+  snippet: string
+  field: 'title' | 'content'
+}
+
+const makeSnippet = (text: string, index: number, length: number): string => {
+  const start = Math.max(0, index - 24)
+  const end = Math.min(text.length, index + length + 40)
+  return `${start > 0 ? '…' : ''}${text.slice(start, end).trim()}${end < text.length ? '…' : ''}`
+}
+
+/**
+ * 在已同步到本地的会话正文里搜索：标题命中 + 用户提问与助手文本命中。
+ * 用一个游标事务扫描 sessions，避免把全部会话读进内存；只保留命中的片段。
+ */
+export const searchLocalSessions = async (query: string): Promise<LocalSearchHit[]> => {
+  const q = query.trim().toLocaleLowerCase()
+  if (!q) {
+    return []
+  }
+  const database = await getDB()
+  const hits: LocalSearchHit[] = []
+  const tx = database.transaction('sessions')
+  let cursor = await tx.store.openCursor()
+  while (cursor) {
+    const session = cursor.value as Session
+    const title = session.title || ''
+    const parts: string[] = []
+    for (const message of session.messages) {
+      if (message.role === 'user') {
+        parts.push(message.content)
+      } else {
+        for (const block of message.blocks) {
+          if (block.type === 'text') {
+            parts.push(block.text)
+          }
+        }
+      }
+    }
+    const body = parts.join('\n')
+    const bodyIndex = body.toLocaleLowerCase().indexOf(q)
+    const titleHit = title.toLocaleLowerCase().includes(q)
+    if (titleHit || bodyIndex >= 0) {
+      hits.push({
+        id: session.id,
+        title,
+        updatedAt: session.updatedAt,
+        snippet: bodyIndex >= 0 ? makeSnippet(body, bodyIndex, q.length) : '',
+        field: bodyIndex >= 0 ? 'content' : 'title',
+      })
+    }
+    cursor = await cursor.continue()
+  }
+  await tx.done
+  return hits
 }
 
 /** 本地存储失败不打断对话，只在控制台留痕 */

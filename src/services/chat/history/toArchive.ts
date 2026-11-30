@@ -12,8 +12,19 @@ import type {
   SessionIndexEntry,
 } from './format.js'
 
-/** 返回图片原件在 ZIP 里的条目名；无原件或非图片附件返回 null，仅导出元数据。 */
-export type ExportImage = (file: { id: string; name: string; isImage: boolean }) => string | null
+/** 附件原件的归档路径；返回 null 表示只导出元数据（没有原件）。 */
+export type ExportOriginal = (file: { id: string; name: string; isImage: boolean }) => string | null
+
+/**
+ * 原件导出范围：
+ * - `images`：严格原版语义，只有图片写 `_files/` 与 `export_path`，文档只留元数据；
+ * - `attachments`：本应用的扩展语义（扩展 ZIP、云端同步），图片与文档都带原件。
+ */
+export type OriginalScope = 'images' | 'attachments'
+
+/** 该附件是否应写入原件（原版兼容导出只写图片）。 */
+export const includeOriginal = (scope: OriginalScope, isImage: boolean) =>
+  isImage || scope === 'attachments'
 
 const iso = (ms: number) => new Date(ms).toISOString()
 
@@ -23,7 +34,7 @@ const isoOrNull = (value: string | null) => {
   return Number.isFinite(ms) ? iso(ms) : null
 }
 
-const userFragments = (message: UserMessage, exportImage: ExportImage): Fragment[] => {
+const userFragments = (message: UserMessage, exportOriginal: ExportOriginal): Fragment[] => {
   const files = message.files.map((file): FileEntry => {
     const isImage = file.isImage
     return {
@@ -32,7 +43,7 @@ const userFragments = (message: UserMessage, exportImage: ExportImage): Fragment
       file_size: file.size,
       token_usage: null,
       inserted_at: iso(message.createdAt),
-      export_path: exportImage({ id: file.id, name: file.name, isImage }),
+      export_path: exportOriginal({ id: file.id, name: file.name, isImage }),
       is_image: isImage,
       width: null,
       height: null,
@@ -226,7 +237,11 @@ const numberMessages = (messages: Message[]) => {
   return { ordered, ids }
 }
 
-export const toSessionFile = (original: Session, exportImage: ExportImage): SessionFile => {
+/** 与 toSessionFile 的消息编号顺序一致，供扩展归档按归档消息 ID 回填配置。 */
+export const orderedMessages = (original: Session): Message[] =>
+  numberMessages(normalizeSession(original).messages).ordered
+
+export const toSessionFile = (original: Session, exportOriginal: ExportOriginal): SessionFile => {
   const session = normalizeSession(original)
   const { ordered, ids } = numberMessages(session.messages)
   const id = (message: Message) => ids.get(message.id) ?? fail('backupInvalidBranches')
@@ -252,7 +267,9 @@ export const toSessionFile = (original: Session, exportImage: ExportImage): Sess
       accumulated_token_usage: message.role === 'user' ? 0 : contextTokens(message),
       inserted_at: iso(message.createdAt),
       fragments:
-        message.role === 'user' ? userFragments(message, exportImage) : assistantFragments(message),
+        message.role === 'user'
+          ? userFragments(message, exportOriginal)
+          : assistantFragments(message),
     }
   })
   const current = getVisibleMessages(session).at(-1)

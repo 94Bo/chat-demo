@@ -28,3 +28,10 @@ export const createLatestReminder = (
     translate('latestReminderLanguage'),
   ].join(',')
 }
+
+/**
+ * 第三方模型不接受 latest_reminder 扩展角色，把同样的元信息接到本轮提问末尾。
+ * 不要放进系统提示：系统提示一变，整段历史的缓存都会失效。
+ */
+export const toStandardNote = (reminder: string): string =>
+  translate('latestReminderNote', { value: reminder })

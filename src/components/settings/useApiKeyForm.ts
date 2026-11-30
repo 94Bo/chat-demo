@@ -1,6 +1,7 @@
 import { useState } from 'react'
-import { ApiError, verifyApiKey } from '../../services/api/client.js'
+import { ApiError } from '../../services/api/client.js'
 import { classifyApiError } from '../../services/api/errors.js'
+import { verifyApiKey } from '../../services/api/models.js'
 import { setApiKey } from '../../services/settings.js'
 import { useTranslate } from '../../i18n/index.js'
 

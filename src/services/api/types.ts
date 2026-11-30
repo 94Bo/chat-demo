@@ -2,9 +2,25 @@
  * Messages API（Anthropic 兼容格式）协议类型，只取本应用用到的部分。
  * 文档：https://api-docs.deepseek.com/zh-cn/api/create-message
  * 声明 deepseek_web_search / deepseek_read_url 或设置 safety_check.level 为 high 时进入扩展模式。
+ * 第三方接入点改用标准请求体（StandardRequest），联网由客户端本地工具完成。
  */
 
-export type ChatModel = 'deepseek-flash' | 'deepseek-v4-pro'
+/** 模型 ID 从 GET /models 动态获取；类型放宽为 string，历史数据里的旧值仍然可用。 */
+export type ChatModel = string
+
+/** GET /models 返回的模型描述，只取本应用用到的字段。 */
+export type ModelInfo = {
+  id: string
+  name: string
+  contextWindow: number
+  maxOutputTokens: number
+  inputModalities: string[]
+  effortLevels: string[]
+  defaultEffort: string
+  systemPromptUpdate: 'in-history' | 'leading-only' | string
+}
+
+export type ModelsResponse = { object: string; data: ModelInfo[] }
 
 // ---------- 响应：内容块 ----------
 
@@ -121,9 +137,27 @@ export type ServerToolBlock =
 /** 用于识别客户端工具调用的内容块类型 */
 export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: unknown }
 
+/** 客户端工具声明（标准 Anthropic tools 格式）：第三方模型由本地执行，不依赖服务端工具 */
+export type ToolParam = {
+  name: string
+  description: string
+  input_schema: Record<string, unknown>
+}
+
+/** 工具执行结果，作为 user 消息的内容块回传给模型 */
+export type ToolResultBlockParam = {
+  type: 'tool_result'
+  tool_use_id: string
+  content: string
+  is_error?: boolean
+}
+
 // ---------- 请求 ----------
 
 export type TextBlockParam = { type: 'text'; text: string }
+
+/** 内联图片：第三方模型的图片理解用 base64 直接发送，不经过 Files API */
+export type InlineImage = { mediaType: string; data: string }
 
 /**
  * 文件块：引用经 Files API 上传的文件，图片用 image、其余用 document；
@@ -131,7 +165,13 @@ export type TextBlockParam = { type: 'text'; text: string }
  */
 export type FileBlockParam = {
   type: 'image' | 'document'
-  source: { type: 'file'; file_id: string }
+  /**
+   * file_id 是官方 Files API 的引用；第三方模型没有该接口，图片理解开启时
+   * 直接用 base64 内联发送（文档仍走 OCR 转文本）。
+   */
+  source:
+    | { type: 'file'; file_id: string }
+    | { type: 'base64'; media_type: string; data: string }
 }
 
 /** 接口接受的调用块；历史只回传 kind 为 read_link 的调用 */
@@ -149,15 +189,19 @@ export type WebFetchToolResultBlockParam = WebFetchToolResultBlock
 export type AssistantBlockParam =
   | TextBlockParam
   | ThinkingBlock
+  | ToolUseBlock
   | ServerToolUseBlockParam
   | WebSearchToolResultBlockParam
   | WebFetchToolResultBlockParam
 
 /** 末尾 assistant 自动触发继续生成，无需 prefix 字段 */
 export type MessageParam =
-  /** Chat Engine 扩展角色，位于对应 user 前；需服务端支持 latest_reminder。 */
+  /** Chat Engine 扩展角色，位于对应 user 前；需服务端支持 latest_reminder，第三方模型不下发。 */
   | { role: 'latest_reminder'; content: string }
-  | { role: 'user'; content: string | (FileBlockParam | TextBlockParam)[] }
+  | {
+      role: 'user'
+      content: string | (FileBlockParam | TextBlockParam | ToolResultBlockParam)[]
+    }
   | { role: 'assistant'; content: AssistantBlockParam[] }
 
 /** 开启联网搜索与边想边搜 */
@@ -172,15 +216,43 @@ export type DeepseekReadUrlTool = {
   name: 'deepseek_read_url'
 }
 
-export type CreateMessageRequest = {
+/**
+ * 思考相关字段（官方与第三方共用）：都不发表示不设置，由上游决定。
+ * effort 是字符串挡位（数字挡位也按字符串发送，网关不接受 JSON 数字）；
+ * 官方支持 none / minimal / low / medium / high / xhigh / ultra / max。
+ */
+export type ThinkingParams = {
+  thinking?: { type: 'enabled' | 'disabled' | 'adaptive' }
+  output_config?: { effort: string }
+}
+
+/**
+ * 标准 Messages 请求体：第三方接入点只用这些字段，工具调用由本地循环（见 chat/agent.ts）驱动。
+ * max_tokens 留空时不发送该字段，由服务端决定输出上限。
+ */
+export type StandardRequest = ThinkingParams & {
   model: ChatModel
   system: string
   messages: MessageParam[]
-  thinking: { type: 'enabled' | 'disabled' }
-  tools: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
-  safety_check: { level: 'high' }
+  /** 客户端工具声明 */
+  tools?: ToolParam[]
+  max_tokens?: number
+  /** 0~2；思考模式下服务端可能忽略。 */
+  temperature?: number
+  /** 0~1；部分模型在思考模式下会钳制或忽略。 */
+  top_p?: number
+}
+
+/** 官方 DeepSeek 扩展模式请求体：服务端工具由云端自动调用，另带内容风控与标题等扩展字段 */
+export type CreateMessageRequest = Omit<StandardRequest, 'tools'> & {
+  /** 关闭「智能搜索」时不下发任何工具，连该字段一起省略 */
+  tools?: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
+  safety_check: { level: 'low' | 'high' }
   title?: { enabled: boolean }
 }
+
+/** streamMessage 接受的请求体：官方扩展模式或第三方标准模式 */
+export type MessageRequestBody = StandardRequest | CreateMessageRequest
 
 // ---------- 响应：流式事件 ----------
 

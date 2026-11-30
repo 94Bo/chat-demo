@@ -79,8 +79,20 @@ export type AssistantMessage = MessageBranch & {
   createdAt: number
   /** 未记录模型时为 null，续写使用当前默认模型。 */
   model: ChatModel | null
-  /** 请求时是否开启深度思考 */
+  /** 请求时是否开启深度思考；新回复由 effort 派生，旧归档沿用该字段。 */
   thinking?: boolean
+  /** 请求时的思考挡位；'off' 表示关闭。缺省时回退 thinking 或当前设置。 */
+  effort?: string
+  /** 本轮请求使用的系统提示词快照。 */
+  systemPrompt?: string
+  /** 本轮请求的采样参数快照。 */
+  sampling?: { temperature: number; topP: number; maxTokens: string }
+  /** 本轮请求的安全等级快照。 */
+  safetyLevel?: 'low' | 'high'
+  /** 用户编辑过助手正文；编辑后的拒绝轮次不再阻止续写与进入上下文。 */
+  edited?: boolean
+  /** 仅内存标记：本轮是「编辑拒绝内容后续写」，失败时回退为新分支。 */
+  __fromEditedRefusal?: boolean
   /** 请求时是否声明 deepseek_web_search；关闭时仍声明 deepseek_read_url */
   search?: boolean
   /** 本轮请求的系统信息快照；各回答版本独立保存，续写沿用。历史消息中缺省的快照保持为空。 */

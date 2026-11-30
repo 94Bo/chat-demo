@@ -1,6 +1,7 @@
 import type {
   AssistantBlockParam,
   FileBlockParam,
+  InlineImage,
   MessageParam,
   MessageStreamEvent,
   OutputBlockStart,
@@ -138,7 +139,8 @@ export const applyEvent = (
 
 /**
  * 回复结束：未结束的思考块以当前时间收尾。
- * 安全拒绝（stop_reason: refusal）时已下发的思考与正文不能撤回，按协议要求由客户端丢弃，只保留工具块。
+ * 安全拒绝时已下发的思考与正文保留在本地，供用户查看、编辑后继续生成；
+ * 是否进入后续请求上下文由 isUsableReply 单独决定。
  */
 export const settleReply = (
   reply: AssistantMessage,
@@ -149,14 +151,11 @@ export const settleReply = (
   ...reply,
   status,
   error,
-  blocks: reply.blocks.flatMap((block): ReplyBlock[] => {
-    if (reply.stopReason === 'refusal' && (block.type === 'thinking' || block.type === 'text')) {
-      return []
-    }
-    return block.type === 'thinking' && block.startedAt !== undefined && block.endedAt === undefined
-      ? [{ ...block, endedAt: now }]
-      : [block]
-  }),
+  blocks: reply.blocks.map((block) =>
+    block.type === 'thinking' && block.startedAt !== undefined && block.endedAt === undefined
+      ? { ...block, endedAt: now }
+      : block
+  ),
 })
 
 /** 回复里所有文本块拼起来，用于复制与判断是否有回答 */
@@ -164,15 +163,15 @@ export const getReplyText = (reply: AssistantMessage) =>
   reply.blocks.map((block) => (block.type === 'text' ? block.text : '')).join('')
 
 /**
- * 只有正常达到输出上限或被停止的回复可续写，报错回复不能续写。
- * 末条限制由调用方判断，拒绝和客户端工具调用不能续写。
+ * 只有正常达到输出上限、被停止或用户编辑过的回复可续写，报错回复不能续写。
+ * 末条限制由调用方判断；未编辑的拒绝和客户端工具调用不能续写。
  * 本轮含服务端工具调用或结果（含 READ_LINK 和孤立结果块）的回复不能续写。
  * 服务端模板提示不能作为续写前缀。
  */
 export const canContinueReply = (reply: AssistantMessage): boolean => {
   if (
     !reply.prefix ||
-    reply.stopReason === 'refusal' ||
+    (reply.stopReason === 'refusal' && !reply.edited) ||
     reply.stopReason === 'tool_use' ||
     reply.blocks.some(
       (block) =>
@@ -186,30 +185,82 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
   }
   return (
     reply.status === 'stopped' ||
-    (reply.status === 'done' && reply.stopReason === 'max_tokens')
+    (reply.status === 'done' && (reply.edited || reply.stopReason === 'max_tokens'))
   )
 }
 
 /**
- * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
+ * 已结束或停止且有回答文本的回复才放进上下文。
+ * 被安全拒绝且未经编辑的轮次不回传；用户编辑后清除 refusal 标记的轮次按普通回复参与上下文。
  * 服务端模板提示不进入上下文。
  */
 const isUsableReply = (message: Message): message is AssistantMessage =>
   message.role === 'assistant' &&
   (message.status === 'done' || message.status === 'stopped') &&
-  message.stopReason !== 'refusal' &&
+  !(message.stopReason === 'refusal' && !message.edited) &&
   !message.blocks.some((block) => block.type === 'text' && block.isTemplate) &&
   getReplyText(message) !== ''
 
-/** 有文件时用内容块数组：先文件后文本，文件按 Files API 的 file_id 引用 */
-const toUserParam = ({ content, files }: UserMessage): MessageParam => {
-  const blocks = toFileBlocks(files)
+/** 附件在第三方接入点下的形态：图片理解开启的图片用 base64 内联，其余用 OCR 文本 */
+type FileOptions = {
+  fileTexts?: ReadonlyMap<string, string>
+  inlineImages?: ReadonlyMap<string, InlineImage>
+}
+
+const toStandardBlocks = (
+  files: FileAttachment[],
+  { fileTexts, inlineImages }: FileOptions
+): (FileBlockParam | TextBlockParam)[] =>
+  files.flatMap((file): (FileBlockParam | TextBlockParam)[] => {
+    const image = inlineImages?.get(file.id)
+    if (image) {
+      return [
+        {
+          type: 'image' as const,
+          source: { type: 'base64' as const, media_type: image.mediaType, data: image.data },
+        },
+      ]
+    }
+    const text = fileTexts?.get(file.id)
+    return text
+      ? [{ type: 'text' as const, text: `<file name="${file.name}">\n${text}\n</file>` }]
+      : []
+  })
+
+/** 附件块：官方接入点用 Files API 的 file_id，第三方接入点用内联图片与识别文本 */
+const fileBlocks = (
+  files: FileAttachment[],
+  options: FileOptions
+): (FileBlockParam | TextBlockParam)[] =>
+  options.fileTexts || options.inlineImages
+    ? toStandardBlocks(files, options)
+    : toFileBlocks(files)
+
+/** 有文件时用内容块数组：先文件后文本 */
+const toUserParam = (
+  { content, files }: UserMessage,
+  options: FileOptions = {}
+): MessageParam => {
+  const blocks = fileBlocks(files, options)
   return blocks.length === 0
     ? { role: 'user', content }
     : {
         role: 'user',
         content: [...blocks, ...(content ? [{ type: 'text' as const, text: content }] : [])],
       }
+}
+
+/**
+ * 把当前信息接到本轮提问末尾；有附件时另起一个文本块，避免与正文混在一起。
+ * 元信息不进系统提示，历史消息序列才能保持严格不变的前缀。
+ */
+const withNote = (param: MessageParam, note: string | undefined): MessageParam => {
+  if (!note || param.role !== 'user') {
+    return param
+  }
+  return typeof param.content === 'string'
+    ? { role: 'user', content: param.content ? `${param.content}\n\n${note}` : note }
+    : { role: 'user', content: [...param.content, { type: 'text', text: note }] }
 }
 
 /**
@@ -296,6 +347,27 @@ export const getContextRounds = (history: Message[]): [UserMessage, AssistantMes
   return rounds
 }
 
+/** 续写、元信息与协议形态的选项 */
+export type RequestOptions = {
+  /** 续写时末尾附带的回答 */
+  prefix?: AssistantMessage
+  /** 续写是否保留本轮的思考及其签名 */
+  thinking?: boolean
+  /** 本轮的用户元信息快照；第三方模型不支持扩展角色，改由提问末尾的 standardNote 携带 */
+  latestReminder?: string
+  /** 第三方模型：只用标准 user / assistant 角色，元信息改由提问末尾的 standardNote 携带 */
+  standard?: boolean
+  /**
+   * 第三方模型的当前信息（日期、星期、地区等）。放在本轮提问末尾而不是系统提示里：
+   * 系统提示保持恒定，历史消息序列才是严格稳定的前缀，跨天也不会整段失效。
+   */
+  standardNote?: string
+  /** 第三方接入点的附件文本（本地 OCR 结果） */
+  fileTexts?: ReadonlyMap<string, string>
+  /** 第三方接入点的内联图片（图片理解开启时按 base64 直传）；两者任一存在时不再发送 file_id */
+  inlineImages?: ReadonlyMap<string, InlineImage>
+}
+
 /**
  * 把会话转成请求的 messages：只保留「提问 + 有回答的回复」成对的轮次，最后接上本轮提问。
  * 失败或没有回答的轮次不进上下文。续写时末尾再带上本轮 assistant。
@@ -303,29 +375,40 @@ export const getContextRounds = (history: Message[]): [UserMessage, AssistantMes
 export const toRequestMessages = (
   history: Message[],
   question: UserMessage,
-  prefix?: AssistantMessage,
-  thinking = prefix?.thinking ?? false,
-  latestReminder?: string
+  {
+    prefix,
+    thinking = prefix?.thinking ?? false,
+    latestReminder,
+    standard = false,
+    standardNote,
+    fileTexts,
+    inlineImages,
+  }: RequestOptions = {}
 ): MessageParam[] => {
+  const files: FileOptions = { fileTexts, inlineImages }
   const messages: MessageParam[] = []
   let previousReminder: string | undefined
   const appendReminder = (reminder: string | undefined) => {
     // 仅在当前分支首次出现或内容变化时插入快照；缺少快照的消息保持原有内容。
-    if (reminder && reminder !== previousReminder) {
-      messages.push({ role: 'latest_reminder', content: reminder })
-      previousReminder = reminder
+    // latest_reminder 是 DeepSeek 扩展角色，第三方模型不支持，改用 standardNote。
+    if (standard || !reminder || reminder === previousReminder) {
+      return
     }
+    messages.push({ role: 'latest_reminder', content: reminder })
+    previousReminder = reminder
   }
+  /** 提问有文字、或至少一个可用附件（file_id 块、识别文本或内联图片）时才算有效轮次 */
+  const hasContent = (user: UserMessage) =>
+    Boolean(user.content) || fileBlocks(user.files, files).length > 0
   for (const [user, reply] of getContextRounds(history)) {
-    // 历史提问没有文字、附件也都没有 serverId 时，提问为空，连同回答一起省略。
-    if (!user.content && toFileBlocks(user.files).length === 0) {
+    if (!hasContent(user)) {
       continue
     }
     appendReminder(reply.latestReminder)
-    messages.push(toUserParam(user), toAssistantParam(reply))
+    messages.push(toUserParam(user, files), toAssistantParam(reply))
   }
   appendReminder(latestReminder)
-  messages.push(toUserParam(question))
+  messages.push(withNote(toUserParam(question, files), standard ? standardNote : undefined))
   if (prefix?.prefix) {
     const assistant = toAssistantParam(prefix, true, thinking)
     // 没有非空白正文或有效思考时直接重发原问题，避免服务端拒绝空 Prefill。

@@ -15,20 +15,33 @@ import type {
 } from '../types.js'
 import { fail } from './errors.js'
 import type { ChatMessage, FileEntry, Fragment, SessionFile } from './format.js'
-import { sessionFilesDir } from './paths.js'
+import { fileExtension, sessionFilesDir } from './paths.js'
 
 export type LocalSession = {
   session: Session
-  /** 本会话目录下应存在的图片：ZIP 条目名 → 文件 ID */
-  images: Map<string, string>
+  /** 本会话目录下应存在的附件原件：ZIP 条目名 → 文件 ID（图片与文档都算） */
+  attachments: Map<string, string>
 }
 
 const time = (value: string) => Date.parse(value)
 
+/**
+ * 归档的 `file_name` 一般带扩展名，但历史导出里出现过无后缀的图片。
+ * 展示层按后缀判定可预览类型，缺后缀会让图片退化成文件卡片，这里补一个保守的 `.jpg`
+ * （图片解码按字节嗅探，不依赖 MIME；保留空名兜底）。
+ */
+const archiveName = (name: string) => {
+  if (fileExtension(name) !== '') {
+    return name
+  }
+  const trimmed = name.replace(/\.+$/, '')
+  return `${trimmed === '' ? 'image' : trimmed}.jpg`
+}
+
 const toFile = (file: FileEntry): FileAttachment => ({
   id: file.id,
   serverId: null,
-  name: file.file_name,
+  name: file.is_image ? archiveName(file.file_name) : file.file_name,
   size: file.file_size,
   isImage: file.is_image,
   // 图片身份来自归档；原件随后从 ZIP 读取后补充具体 MIME。
@@ -221,13 +234,9 @@ const toAssistant = (message: ChatMessage): AssistantMessage => {
     search: message.search_enabled,
     prefix: false,
     status: replyStatus[message.status],
-    // 拒绝回复丢弃模型正文和思考，保留模板提示与工具步骤。
+    // 拒绝回复保留正文与思考（供查看/编辑后继续生成），仅标记停止原因。
     ...(refused ? { stopReason: 'refusal' as const } : {}),
-    blocks: refused
-      ? blocks.filter(
-          (block) => block.type !== 'thinking' && (block.type !== 'text' || block.isTemplate)
-        )
-      : blocks,
+    blocks,
   }
 }
 
@@ -270,7 +279,7 @@ const buildTree = (file: SessionFile): Pick<Session, 'messages' | 'rootMessageId
   return { messages, rootMessageId: current.id }
 }
 
-/** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的图片。 */
+/** 转换单个会话，并列出本会话目录下需要从 ZIP 读取的附件原件。 */
 export const toLocalSession = (file: SessionFile): LocalSession => {
   const session: Session = {
     id: file.id,
@@ -280,31 +289,28 @@ export const toLocalSession = (file: SessionFile): LocalSession => {
     updatedAt: time(file.updated_at),
     ...buildTree(file),
   }
-  const images = new Map<string, string>()
+  const attachments = new Map<string, string>()
   for (const message of file.messages) {
     for (const item of message.fragments) {
       if (item.type !== 'FILE') {
         continue
       }
       for (const entry of item.files) {
-        if (!entry.is_image) {
-          continue
-        }
-        // 读取端把条目名规范为 NFC，引用也按同样规则比较。
+        // 图片与文档都可能有原件；只有 export_path 指向本会话目录的条目才需要读盘。
         const path = entry.export_path?.normalize('NFC')
         if (path === undefined) {
           continue
         }
-        // 图片只能在本会话目录下，同一条目不能对应不同文件。
+        // 原件只能在本会话目录下，同一条目不能对应不同文件。
         if (
           !path.startsWith(sessionFilesDir(file.id)) ||
-          (images.get(path) ?? entry.id) !== entry.id
+          (attachments.get(path) ?? entry.id) !== entry.id
         ) {
           fail('backupInvalidFiles')
         }
-        images.set(path, entry.id)
+        attachments.set(path, entry.id)
       }
     }
   }
-  return { session, images }
+  return { session, attachments }
 }

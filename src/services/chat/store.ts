@@ -1,8 +1,17 @@
 import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
+import { blobToDataUrl, splitDataUrl } from '../../utils/dataUrl.js'
 import { createId } from '../../utils/id.js'
+import { resizeUploadImage } from '../../utils/resizeUploadImage.js'
 import { ApiError, streamMessage } from '../api/client.js'
-import type { ChatModel, CreateMessageRequest } from '../api/types.js'
+import { recognizeFile } from '../api/ocr.js'
+import type {
+  DeepseekReadUrlTool,
+  DeepseekWebSearchTool,
+  InlineImage,
+  MessageStreamEvent,
+  StandardRequest,
+} from '../api/types.js'
 import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
 import {
   cancelUpload,
@@ -11,7 +20,19 @@ import {
   uploadAttachment,
   useUploads,
 } from '../attachments.js'
-import { useSettings } from '../settings.js'
+import {
+  DEFAULT_EFFORT,
+  DEFAULT_MODEL,
+  DEFAULT_SYSTEM_PROMPT,
+  activeEndpoint,
+  getActiveApiKey,
+  getGenerationSettings,
+  isVisionEnabled,
+  useSettings,
+  type CustomEndpoint,
+} from '../settings.js'
+import { isEffortDefault, isEffortLevel, isThinkingOff, EFFORT_NONE } from '../thinking.js'
+import { agentTools, readTurn, runAgent } from './agent.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import * as db from './db.js'
 import {
@@ -21,7 +42,7 @@ import {
   getDraft,
   prepareDraftMessage,
 } from './drafts.js'
-import { createLatestReminder } from './latestReminder.js'
+import { createLatestReminder, toStandardNote } from './latestReminder.js'
 import {
   applyEvent,
   canContinueReply,
@@ -39,29 +60,24 @@ import {
   type UserMessage,
 } from './types.js'
 
-/** deepseek-flash 同时支持深度思考与图片输入 */
-const MODEL: ChatModel = 'deepseek-flash'
-/** 所有生成请求统一携带的助手身份说明 */
-const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
-/** 安全审核固定开启，所有请求都走扩展模式 */
-const SAFETY_CHECK = { level: 'high' } as const
 /** 服务端判定 file_id 失效后，重新补传并重发的最多次数（不含首次请求） */
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
 const FILE_RETRY_BASE_DELAY = 1000
 
-/** 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）。 */
-const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
-  const tools: CreateMessageRequest['tools'] = [
-    { type: 'deepseek_read_url', name: 'deepseek_read_url' },
-  ]
-  if (search) {
-    tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' })
-  }
-  return tools
-}
+/**
+ * 官方接入点的服务端工具。关闭「智能搜索」时不下发任何联网工具：
+ * 模型既不能搜索也不能读取链接，只能用已有知识回答。
+ */
+const serverTools = (search: boolean): (DeepseekReadUrlTool | DeepseekWebSearchTool)[] =>
+  search
+    ? [
+        { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+        { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+      ]
+    : []
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
 const titleRequests = new Set<AbortController>()
@@ -260,19 +276,115 @@ export const bindChatPersistence = () => {
   }
 }
 
-/** 按当前开关创建回复：深度思考对应 thinking，智能搜索控制 deepseek_web_search。 */
+/** 按当前生成设置创建回复，并把本轮请求配置快照保存在消息上供续写沿用。 */
 const createReply = (): AssistantMessage => {
-  const { thinking, search } = useSettings.getState()
+  const generation = getGenerationSettings()
+  const maxTokens =
+    /^\d+$/.test(generation.maxTokens) && Number(generation.maxTokens) >= 1
+      ? generation.maxTokens
+      : ''
   return {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
-    model: MODEL,
-    thinking,
-    search,
+    model: generation.model || DEFAULT_MODEL,
+    // default 表示由上游决定，none 表示关闭，都不标成「开启思考」
+    thinking: isEffortLevel(generation.effort),
+    effort: generation.effort || DEFAULT_EFFORT,
+    systemPrompt: generation.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+    sampling: {
+      temperature: generation.temperature,
+      topP: generation.topP,
+      maxTokens,
+    },
+    safetyLevel: generation.safetyLevel,
+    search: generation.search,
     prefix: true,
     status: 'pending',
     blocks: [],
+  }
+}
+
+/** 续写时优先沿用原回复的请求快照，旧数据回退到当前设置。 */
+const resolveGeneration = (reply: AssistantMessage) => {
+  const current = getGenerationSettings()
+  const effort = reply.effort ?? (reply.thinking ? 'high' : EFFORT_NONE)
+  return {
+    model: reply.model || current.model || DEFAULT_MODEL,
+    system: reply.systemPrompt ?? current.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+    effort,
+    safetyLevel: reply.safetyLevel ?? current.safetyLevel,
+    search: reply.search ?? current.search,
+    sampling: reply.sampling ?? {
+      temperature: current.temperature,
+      topP: current.topP,
+      maxTokens: current.maxTokens,
+    },
+  }
+}
+
+/**
+ * 思考字段（字段类型都是字符串，数字挡位也按字符串原样发，网关会拒绝 JSON 数字）：
+ * - default 什么都不发，由上游决定（官方默认是开启思考）；
+ * - none（旧值 off）同时下发 thinking.type=disabled 与 effort=none：
+ *   部分网关会忽略 thinking，只有 effort=none 才能真正关掉思考；
+ * - 其余挡位开启思考并下发强度。
+ */
+const thinkingParams = (effort: string) =>
+  isEffortDefault(effort)
+    ? {}
+    : isThinkingOff(effort)
+      ? {
+          thinking: { type: 'disabled' as const },
+          output_config: { effort: EFFORT_NONE },
+        }
+      : { thinking: { type: 'enabled' as const }, output_config: { effort } }
+
+/** 把生成设置转成请求体字段；思考强度通过 output_config.effort 下发。 */
+const generationBody = (reply: AssistantMessage) => {
+  const { model, system, effort, safetyLevel, sampling } = resolveGeneration(reply)
+  const maxTokens = /^\d+$/.test(sampling.maxTokens) ? Number(sampling.maxTokens) : undefined
+  return {
+    model,
+    system,
+    ...thinkingParams(effort),
+    safety_check: { level: safetyLevel },
+    ...(maxTokens !== undefined && maxTokens >= 1 ? { max_tokens: maxTokens } : {}),
+    temperature: sampling.temperature,
+    top_p: sampling.topP,
+  }
+}
+
+/**
+ * 第三方模型的请求体：只用标准字段，不下发内容风控、服务端工具与标题等 DeepSeek 扩展；
+ * 用户元信息随本轮提问下发（见 reply.ts 的 standardNote），系统提示保持恒定以便缓存前缀。
+ */
+const standardBody = (reply: AssistantMessage): Omit<StandardRequest, 'messages' | 'tools'> => {
+  const { model, system, effort, sampling } = resolveGeneration(reply)
+  const maxTokens = /^\d+$/.test(sampling.maxTokens) ? Number(sampling.maxTokens) : undefined
+  return {
+    model,
+    system,
+    ...thinkingParams(effort),
+    ...(maxTokens !== undefined && maxTokens >= 1 ? { max_tokens: maxTokens } : {}),
+    temperature: sampling.temperature,
+    top_p: sampling.topP,
+  }
+}
+
+/**
+ * 第三方接入点是否把图片按内联 base64 发送：模型声明了图像输入，或用户为该模型打开了
+ * 「使用图片理解」。开启后图片不再走 OCR。
+ */
+const usesInlineImages = (endpoint: CustomEndpoint, model: string) =>
+  isVisionEnabled(model) ||
+  endpoint.models.some((item) => item.id === model && item.inputModalities.includes('image'))
+
+/** 第三方接入点没有服务端标题能力，用提问开头兜底，避免会话列表里全是默认名 */
+const setFallbackTitle = (sessionId: string, question: string) => {
+  const title = question.replace(/\s+/g, ' ').trim().slice(0, 24)
+  if (title) {
+    updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
   }
 }
 
@@ -393,10 +505,14 @@ const waitForIdle = (sessionId?: string) =>
   })
 
 /**
- * 替换历史对话：先写入暂存，成功后原子替换旧记录；写入为空即删除全部会话与附件。
+ * 替换/合并历史对话：先写入暂存，成功后原子落库；写入为空即删除全部会话与附件。
  * 期间停止生成并禁止修改会话；失败时清除暂存，保留原有记录。
+ * mode='replace'（默认）整体替换；mode='merge' 按 id 合并，保留已有会话。
  */
-export const replaceHistory = async (write: () => Promise<void>): Promise<number> => {
+export const replaceHistory = async (
+  write: () => Promise<void>,
+  mode: 'replace' | 'merge' = 'replace'
+): Promise<number> => {
   if (get().importingHistory) {
     throw new Error('History replacement is already in progress')
   }
@@ -415,7 +531,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     let summaries: SessionSummary[]
     try {
       await write()
-      summaries = await db.commitStaging()
+      summaries = mode === 'merge' ? await db.mergeStaging() : await db.commitStaging()
     } catch (error) {
       await db.clearStaging().catch(db.reportStorageError('clear unfinished history replacement'))
       throw error
@@ -424,15 +540,20 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     unsavedSessions.clear()
     pendingFiles.clear()
     clearAllDrafts()
-    set({
+    set((state) => ({
       ready: true,
       initError: false,
-      sessions: sortSessions(summaries),
+      // 合并模式：保留现有列表条目并补入本次导入的会话。
+      sessions: sortSessions(
+        mode === 'merge'
+          ? [...new Map([...state.sessions, ...summaries].map((s) => [s.id, s])).values()]
+          : summaries
+      ),
       sessionCache: {},
       sessionLoadErrors: {},
       sessionSaveErrors: {},
       activeId: null,
-    })
+    }))
     return summaries.length
   } finally {
     set({ importingHistory: false })
@@ -598,8 +719,8 @@ export const sendMessage = (targetSessionId: string | null) => {
     files: files.map(({ id, serverId, name, size, isImage, mimeType }) => ({
       id,
       serverId,
-      // 草稿附件已上传成功，每张图片都在上传前检查过长边，超限的已缩小。
-      imageSizeChecked: isImage,
+      // 上传成功的图片已检查过长边；第三方接入点的附件不上传，无需标记
+      imageSizeChecked: isImage && serverId !== null,
       name,
       size,
       isImage,
@@ -683,6 +804,53 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
   return true
 }
 
+/**
+ * 原地编辑助手回复：不新增分支，保留思考与工具块，替换正文。
+ * 编辑后清除 refusal 标记、允许续写。
+ */
+export const editAssistantReply = (
+  sessionId: string,
+  messageId: string,
+  content: string
+): boolean => {
+  if (get().importingHistory || deletingSessions.has(sessionId) || getStreamController(sessionId)) {
+    return false
+  }
+  const session = getSession(sessionId)
+  if (!session) {
+    return false
+  }
+  const path = getVisibleMessages(session)
+  const previous = path.find((message) => message.id === messageId)
+  if (previous?.role !== 'assistant') {
+    return false
+  }
+  const text = content.trim()
+  if (!text) {
+    return false
+  }
+  const wasRefusal = previous.stopReason === 'refusal'
+  const edited: AssistantMessage = {
+    ...previous,
+    blocks: [
+      // 思考与工具步骤保留在正文之前；原正文（含模板提示）整体替换为用户编辑内容。
+      ...previous.blocks.filter((block) => block.type !== 'text'),
+      { type: 'text', text },
+    ],
+    edited: true,
+    __fromEditedRefusal: wasRefusal,
+    prefix: true,
+    status: 'done',
+    stopReason: undefined,
+    stopDetails: undefined,
+    error: undefined,
+  }
+  updateReply(sessionId, edited)
+  updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
+  persist(sessionId)
+  return true
+}
+
 export const selectMessageVersion = (sessionId: string, messageId: string) => {
   if (get().importingHistory || deletingSessions.has(sessionId)) {
     return
@@ -714,13 +882,16 @@ export const continueReply = (sessionId: string, messageId: string) => {
   ) {
     return
   }
-  const { thinking, search } = useSettings.getState()
+  const generation = resolveGeneration(previous)
   const reply: AssistantMessage = {
     ...previous,
-    // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? MODEL,
-    thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
+    model: generation.model,
+    thinking: generation.effort !== 'off',
+    effort: generation.effort,
+    systemPrompt: generation.system,
+    sampling: generation.sampling,
+    safetyLevel: generation.safetyLevel,
+    search: generation.search,
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
@@ -729,7 +900,12 @@ export const continueReply = (sessionId: string, messageId: string) => {
   updateReply(sessionId, reply)
   updateSession(sessionId, (s) => ({ ...s, updatedAt: Date.now() }))
   persist(sessionId)
-  void streamReply(sessionId, reply, { history: path.slice(0, -2), question, prefix: previous })
+  void streamReply(sessionId, reply, {
+    history: path.slice(0, -2),
+    question,
+    prefix: previous,
+    force: previous.__fromEditedRefusal === true,
+  })
 }
 
 /** 附件补传失败后重试：保留原回答位置，重新补传并请求 */
@@ -758,7 +934,13 @@ export const retryUpload = (sessionId: string, messageId: string) => {
   void streamReply(sessionId, reply, { history: path.slice(0, index - 1), question })
 }
 
-type Request = { history: Message[]; question: UserMessage; prefix?: AssistantMessage }
+type Request = {
+  history: Message[]
+  question: UserMessage
+  prefix?: AssistantMessage
+  /** 编辑后的拒绝续写：再次被拒或报错时回退新分支 */
+  force?: boolean
+}
 
 /**
  * 将 serverId 写回所有引用同一附件的消息。传入 null 会清除超限旧图的 ID，触发补传。
@@ -833,7 +1015,7 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
-  const apiKey = useSettings.getState().apiKey ?? ''
+  const apiKey = getActiveApiKey()
   const serverIds = new Map<string, string>()
   // 停止生成立即生效；上传本身不取消（输入框与其他消息可能共用同一任务），完成后照常写回 serverId
   const aborted = new Promise<never>((_, reject) => {
@@ -898,6 +1080,83 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
     question: resolve(request.question),
     prefix: request.prefix,
   }
+}
+
+/** 附件识别结果缓存：同一附件只识别一次，多轮对话与各分支复用 */
+const ocrTexts = new Map<string, string>()
+/** 内联图片缓存（图片理解开启时） */
+const inlineImages = new Map<string, InlineImage>()
+/** 内联图片的长边上限：原图过大时 base64 请求体会超限 */
+const MAX_INLINE_IMAGE_EDGE = 2048
+
+/** 读取本地原件并转成内联图片；原件缺失时返回 null */
+const loadInlineImage = async (
+  file: FileAttachment,
+  signal: AbortSignal
+): Promise<InlineImage | null> => {
+  const blob = await db.loadFile(file.id).catch(() => undefined)
+  if (!blob) {
+    return null
+  }
+  const source = new File([blob], file.name, { type: blob.type || file.mimeType })
+  const resized = await resizeUploadImage(source, signal, MAX_INLINE_IMAGE_EDGE)
+  return splitDataUrl(await blobToDataUrl(resized))
+}
+
+/**
+ * 第三方接入点没有 Files API，附件在本地处理后再发：图片且「使用图片理解」开启时按 base64
+ * 内联；其余交给官方 OCR 转成文本。结果按附件 id 缓存；本轮提问的附件失败按错误收尾，
+ * 历史附件失败静默跳过（下次发送再试）。
+ */
+const prepareRequestFiles = async (request: Request, vision: boolean, signal: AbortSignal) => {
+  const epoch = historyEpoch
+  const texts = new Map<string, string>()
+  const images = new Map<string, InlineImage>()
+  const questionIds = new Set(request.question.files.map((file) => file.id))
+  const files = [
+    ...request.question.files,
+    ...getContextRounds(request.history).flatMap(([user]) => user.files),
+  ]
+  for (const file of files) {
+    // 开了图片理解的图片直接内联，否则（含文档）走 OCR
+    const inline = file.isImage && vision
+    const image = inline ? inlineImages.get(file.id) : undefined
+    if (image) {
+      images.set(file.id, image)
+      continue
+    }
+    const text = inline ? undefined : ocrTexts.get(file.id)
+    if (text !== undefined) {
+      texts.set(file.id, text)
+      continue
+    }
+    throwIfAborted(signal)
+    try {
+      if (inline) {
+        const loaded = await loadInlineImage(file, signal)
+        if (loaded) {
+          if (epoch === historyEpoch) {
+            inlineImages.set(file.id, loaded)
+          }
+          images.set(file.id, loaded)
+        }
+      } else {
+        const blob = await db.loadFile(file.id).catch(() => undefined)
+        if (blob) {
+          const recognized = await recognizeFile(blob, file.name, signal)
+          if (epoch === historyEpoch) {
+            ocrTexts.set(file.id, recognized)
+          }
+          texts.set(file.id, recognized)
+        }
+      }
+    } catch (error) {
+      if (questionIds.has(file.id) || signal.aborted) {
+        throw error
+      }
+    }
+  }
+  return { texts, images }
 }
 
 /** 本次请求实际会用到的服务端 file_id */
@@ -1003,9 +1262,26 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     for (let attempt = 0; ; attempt += 1) {
       /** 附件补齐前出错属于上传失败，请求还没有发出 */
       let preparing = true
+      /** 附件在本地识别（第三方接入点），失败时按识别失败提示 */
+      let recognizing = false
       let receivedContent = false
       try {
-        const prepared = await prepareFiles(sessionId, request, controller.signal)
+        throwIfAborted(controller.signal)
+        // 第三方接入点没有 Files API：附件在本地识别成文本；官方接入点仍按 file_id 补传
+        const endpoint = activeEndpoint()
+        const generation = resolveGeneration(initial)
+        const prepared = endpoint
+          ? refreshRequest(sessionId, request)
+          : await prepareFiles(sessionId, request, controller.signal)
+        recognizing = Boolean(endpoint)
+        // 图片理解开启时图片内联发送，其余附件走 OCR；官方接入点继续用 Files API
+        const files = endpoint
+          ? await prepareRequestFiles(
+              prepared,
+              usesInlineImages(endpoint, generation.model),
+              controller.signal
+            )
+          : undefined
         preparing = false
         // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
         const latestReminder = prepared.prefix
@@ -1014,28 +1290,20 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
-        const messages = toRequestMessages(
-          prepared.history,
-          prepared.question,
-          prepared.prefix,
-          initial.thinking ?? false,
-          latestReminder
-        )
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
-            model: initial.model ?? MODEL,
-            system: SYSTEM_PROMPT,
-            messages,
-            thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-            safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
-            ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
-          controller.signal
-        )
+        // 第三方接入点走标准协议与本地工具循环；官方接入点沿用服务端的扩展能力。
+        const messages = toRequestMessages(prepared.history, prepared.question, {
+          prefix: prepared.prefix,
+          // 第三方模型不回传思考块，续写只带正文
+          thinking: !endpoint && isEffortLevel(generation.effort),
+          latestReminder,
+          standard: Boolean(endpoint),
+          // 第三方模型不支持 latest_reminder 角色：当前信息随本轮提问下发，系统提示保持恒定
+          ...(endpoint && latestReminder ? { standardNote: toStandardNote(latestReminder) } : {}),
+          ...(files ? { fileTexts: files.texts, inlineImages: files.images } : {}),
+        })
         const blockIndexes = new Map<number, number>()
-        for await (const event of events) {
+        /** 每个事件都先更新界面；工具调用由 readTurn 另行收集 */
+        const consume = (event: MessageStreamEvent) => {
           receivedContent ||= event.type === 'content_block_start'
           if (
             event.type === 'message_delta' &&
@@ -1056,7 +1324,36 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             frame ||= requestAnimationFrame(flush)
           }
         }
+        if (endpoint) {
+          await runAgent({
+            apiKey: getActiveApiKey(),
+            body: standardBody(initial),
+            messages,
+            tools: agentTools(generation.search),
+            signal: controller.signal,
+            onEvent: consume,
+          })
+        } else {
+          const tools = serverTools(generation.search)
+          await readTurn(
+            streamMessage(
+              getActiveApiKey(),
+              {
+                ...generationBody(initial),
+                messages,
+                // 关闭智能搜索时连 tools 字段都不下发，避免进入服务端工具的扩展模式
+                ...(tools.length > 0 ? { tools } : {}),
+                ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+              },
+              controller.signal
+            ),
+            consume
+          )
+        }
         reply = settleReply(reply, 'done', Date.now())
+        if (endpoint && titleRequests.has(controller)) {
+          setFallbackTitle(sessionId, prepared.question.content)
+        }
         break
       } catch (error) {
         if (controller.signal.aborted) {
@@ -1067,7 +1364,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           reply = settleReply(reply, 'error', Date.now(), {
             kind: 'upload',
             message: '',
-            localMessage: describeUploadError(error),
+            localMessage: recognizing ? { key: 'ocrFailed' } : describeUploadError(error),
             retryable: isRetryableApiError(error),
           })
           break
@@ -1085,15 +1382,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
           continue
         }
-        if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
-          // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
-          reply = settleReply(reply, 'done', Date.now())
-        } else if (error instanceof ApiError) {
+        // 缺了 message_stop 的流已经在 readTurn 里按本轮是否收到 message_delta 判定过了；
+        // 走到这里的 interrupted 表示本轮确实没走完，必须让用户看到，不能当成正常结束。
+        if (error instanceof ApiError) {
           reply = settleReply(reply, 'error', Date.now(), {
             kind: error.kind,
-            message: error.message,
+            message: error.kind === 'interrupted' ? '' : error.message,
             status: error.status,
-            localMessage: error.localMessage,
+            localMessage:
+              error.kind === 'interrupted' ? { key: 'replyInterrupted' } : error.localMessage,
           })
         } else {
           reply = settleReply(reply, 'error', Date.now(), {
@@ -1115,5 +1412,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       ),
     }))
     persist(sessionId)
+    // 编辑拒绝内容后续写仍被拒 / 报错：保留用户编辑，另开新分支重新生成一次。
+    if (
+      initial.__fromEditedRefusal &&
+      request.force &&
+      !controller.signal.aborted &&
+      (reply.stopReason === 'refusal' || reply.status === 'error')
+    ) {
+      queueMicrotask(() => regenerateReply(sessionId, initial.id))
+    }
   }
 }

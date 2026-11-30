@@ -1,6 +1,7 @@
 import { formatDate } from '../../utils/format.js'
 import * as db from './db.js'
 import type { ImportProgressCallback } from './history/importArchive.js'
+import type { OriginalScope } from './history/toArchive.js'
 import { replaceHistory, useChatStore } from './store.js'
 import type { Session } from './types.js'
 
@@ -17,13 +18,20 @@ const enqueueBackup = <T>(run: () => Promise<T>): Promise<T> => {
 
 const backupFileName = (date: Date) => `deepseek_data-${formatDate(date)}.zip`
 
-/** 导出为历史会话导出格式的 ZIP，可再次导入。 */
-export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
+/**
+ * 导出为历史会话导出格式的 ZIP，可再次导入。
+ * 默认 `images`：与原版一致，只有图片带原件，文档只留元数据（可被官方网页版直接导入）。
+ */
+export const exportHistory = (
+  scope: OriginalScope = 'images'
+): Promise<{ name: string; blob: Blob }> =>
   enqueueBackup(async () => {
-    // 列表和已加载内容保留导出开始时的快照；未打开的会话逐条读取，不填满详情缓存。
-    const { sessions, sessionCache } = useChatStore.getState()
+    // 以本地库为准读取摘要，避免界面列表尚未刷新导致只导出少数会话。
+    // 已缓存的详情优先（含未保存的编辑），未打开的会话逐条读取，不填满详情缓存。
+    const { sessionCache } = useChatStore.getState()
+    const summaries = await db.loadSessionSummaries()
     async function* readSessions(): AsyncGenerator<Session> {
-      for (const summary of sessions) {
+      for (const summary of summaries) {
         const session = Object.hasOwn(sessionCache, summary.id)
           ? sessionCache[summary.id]
           : await db.loadSession(summary.id)
@@ -36,22 +44,25 @@ export const exportHistory = (): Promise<{ name: string; blob: Blob }> =>
     }
     const { exportArchive } = await import('./history/exportArchive.js')
     const now = new Date()
-    const blob = await exportArchive(readSessions())
+    const blob = await exportArchive(readSessions(), scope)
     return { name: backupFileName(now), blob }
   })
 
 /**
  * 确认覆盖后调用：先检查 ZIP 格式与版本，校验失败时保留正在生成的回答；
- * 通过后从 ZIP 流式写入暂存，成功才替换原有会话与图片原件。返回导入的会话数。
+ * 通过后从 ZIP 流式写入暂存，成功才按 id 合并进现有会话与图片原件（多次导入累积）。
+ * 返回本次导入的会话数。
  */
 export const importHistory = (file: File, onProgress?: ImportProgressCallback): Promise<number> =>
   enqueueBackup(async () => {
     const { checkArchiveFormat, importArchive } = await import('./history/importArchive.js')
     await checkArchiveFormat(file)
-    return replaceHistory(() => importArchive(file, onProgress))
+    return replaceHistory(() => importArchive(file, onProgress), 'merge')
   })
 
-/** 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。 */
+/**
+ * 确认删除后调用：以空历史原子替换全部本地会话与附件，保留 API Key 和其他设置。
+ */
 export const clearHistory = (): Promise<void> =>
   enqueueBackup(async () => {
     await replaceHistory(async () => {})

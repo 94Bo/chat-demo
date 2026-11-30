@@ -152,6 +152,8 @@ const enqueueUpload = (
 export type UploadTask =
   | { status: 'uploading' }
   | { status: 'done'; serverId: string }
+  /** 第三方接入点不走 Files API：附件留在本地，发送前由 OCR 转成文本 */
+  | { status: 'local' }
   | { status: 'error'; error: TranslationMessage; retryable: boolean }
 
 type UploadState = { tasks: Record<string, UploadTask> }
@@ -213,6 +215,9 @@ export const cancelUpload = (id: string) => {
   pending.get(id)?.controller.abort()
   setTask(id, null)
 }
+
+/** 标记附件不需要上传（第三方接入点改为本地识别） */
+export const markAttachmentLocal = (id: string) => setTask(id, { status: 'local' })
 
 /** 检查旧图片的 file_id。超限返回 null 以触发补传，无法读取原件时保留原 ID。 */
 export const checkImageFileIds = async (files: FileAttachment[], signal: AbortSignal) => {

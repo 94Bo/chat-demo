@@ -249,6 +249,7 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .collapsedToggles .toggleLabel {
@@ -294,6 +295,154 @@
     &:hover {
       background-color: var(--dsw-alias-button-ghost-active-hover);
     }
+  }
+}
+
+/* 模型与思考强度各自一个按钮 */
+.modelToggle {
+  max-width: 200px;
+}
+
+.effortToggle {
+  max-width: 150px;
+}
+
+.combinedLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.arrow {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+.combinedMenu {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 14px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-specific-menu);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  font-size: 13px;
+}
+
+.menuSection {
+  padding: 8px 10px 4px;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+}
+
+.menuHint {
+  padding: 8px 10px;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+}
+
+.combinedOption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--dsw-alias-label-primary);
+
+  &:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  svg {
+    flex-shrink: 0;
+    color: var(--dsw-alias-brand-text);
+  }
+}
+
+/* 菜单顶部的图片理解开关：与下面的模型列表隔开 */
+.menuVision {
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+
+/* 菜单里的开关行（如「使用图片理解」） */
+.menuCheck {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  input {
+    margin: 2px 0 0;
+    accent-color: var(--dsw-alias-brand-text);
+  }
+}
+
+.menuCheckText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.menuCheckHint {
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* 思考强度的自定义输入 */
+.effortInputRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.effortInput {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+
+  &:focus {
+    outline: none;
+    border-color: var(--dsw-alias-button-ghost-active-border);
+  }
+}
+
+.effortSave {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: transparent;
+  color: var(--dsw-alias-brand-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
   }
 }
 

@@ -160,6 +160,9 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
       return isString(value.signature) ? (value as ContentBlockDelta) : null
     case 'citations_delta':
       return isCitation(value.citation) ? (value as ContentBlockDelta) : null
+    case 'input_json_delta':
+      // 客户端工具调用的参数增量，由调用方拼接成完整 input
+      return isString(value.partial_json) ? (value as ContentBlockDelta) : null
     default:
       return null
   }

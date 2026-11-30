@@ -20,17 +20,21 @@ const readUploadImage = async (blob: Blob) => {
 export const isUploadImageOversized = async (blob: Blob): Promise<boolean> =>
   (await readUploadImage(blob)).longestEdge > MAX_IMAGE_EDGE
 
-/** 图片在尺寸上限内时返回原文件，超限时生成按比例缩小的上传副本。 */
-export const resizeUploadImage = async (file: File, signal?: AbortSignal): Promise<File> => {
+/** 图片在尺寸上限内时返回原文件，超限时生成按比例缩小的副本。内联 base64 时可用更小的上限。 */
+export const resizeUploadImage = async (
+  file: File,
+  signal?: AbortSignal,
+  maxEdge = MAX_IMAGE_EDGE
+): Promise<File> => {
   throwIfAborted(signal)
   const { image, longestEdge } = await readUploadImage(file)
   throwIfAborted(signal)
-  if (longestEdge <= MAX_IMAGE_EDGE) {
+  if (longestEdge <= maxEdge) {
     return file
   }
 
   // 宽和高都乘以「长边上限 ÷ 原图长边」，这样横图和竖图都能按原比例缩到同一上限。
-  const scale = MAX_IMAGE_EDGE / longestEdge
+  const scale = maxEdge / longestEdge
   const canvas = document.createElement('canvas')
   // 画布宽高需要整数像素。极细长图的短边可能舍入为 0，因此至少保留 1 像素。
   canvas.width = Math.max(1, Math.round(image.naturalWidth * scale))

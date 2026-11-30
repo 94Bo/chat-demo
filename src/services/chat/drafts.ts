@@ -4,11 +4,13 @@ import { createId } from '../../utils/id.js'
 import {
   cancelUpload,
   isImage,
+  markAttachmentLocal,
   resolveMimeType,
   uploadAttachment,
   validateFiles,
   type UploadTask,
 } from '../attachments.js'
+import { activeEndpoint } from '../settings.js'
 import type { FileAttachment } from './types.js'
 
 export type DraftAttachment = {
@@ -56,6 +58,15 @@ const upload = (attachment: DraftAttachment, apiKey: string) => {
   ).catch(() => {})
 }
 
+/** 第三方接入点没有 Files API：只标记为本地附件，发送前用官方 OCR 转成文本 */
+const prepareAttachment = (attachment: DraftAttachment, apiKey: string) => {
+  if (activeEndpoint()) {
+    markAttachmentLocal(attachment.id)
+    return
+  }
+  upload(attachment, apiKey)
+}
+
 /** 整批校验通过后才加入草稿并开始上传。 */
 export const addDraftFiles = (
   sessionId: string | null,
@@ -77,7 +88,7 @@ export const addDraftFiles = (
     })
   )
   updateDraft(sessionId, (draft) => ({ ...draft, attachments: [...draft.attachments, ...added] }))
-  added.forEach((attachment) => upload(attachment, apiKey))
+  added.forEach((attachment) => prepareAttachment(attachment, apiKey))
   return null
 }
 
@@ -88,25 +99,25 @@ export const retryDraftAttachment = (
 ) => {
   const attachment = getDraft(sessionId).attachments.find((item) => item.id === attachmentId)
   if (attachment) {
-    upload(attachment, apiKey)
+    prepareAttachment(attachment, apiKey)
   }
 }
 
-/** 发送按钮和实际提交共用规则：有内容，且全部附件已上传成功。 */
+/** 发送按钮和实际提交共用规则：有内容，且全部附件已就绪（上传完成或本地待识别）。 */
 export const prepareDraftMessage = (draft: Draft, tasks: Record<string, UploadTask>) => {
   const text = draft.text.trim()
   if (!text && draft.attachments.length === 0) {
     return null
   }
-  const files: (FileAttachment & { serverId: string; blob: Blob })[] = []
+  const files: (FileAttachment & { blob: Blob })[] = []
   for (const attachment of draft.attachments) {
     const task = tasks[attachment.id]
-    if (task?.status !== 'done' || !task.serverId) {
+    if (!task || task.status === 'uploading' || task.status === 'error') {
       return null
     }
     files.push({
       id: attachment.id,
-      serverId: task.serverId,
+      serverId: task.status === 'done' ? task.serverId : null,
       name: attachment.file.name,
       size: attachment.file.size,
       isImage: attachment.isImage,

@@ -1,10 +1,14 @@
 import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
-import { memo } from 'react'
-import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
+import { IconEditOutline16, IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
-import { continueReply, regenerateReply } from '../../services/chat/store.js'
+import { canContinueReply, getReplyText } from '../../services/chat/reply.js'
+import {
+  continueReply,
+  editAssistantReply,
+  regenerateReply,
+} from '../../services/chat/store.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
 import type { AssistantMessage as AssistantMessageType } from '../../services/chat/types.js'
 import { openSettings } from '../settings/settingsDialogState.js'
@@ -47,9 +51,27 @@ export const AssistantMessage = memo(function AssistantMessage({
   const view = useReplyView(message, streaming)
   const panelEntry = useSearchPanel((state) => state.entry)
   const notice = streaming ? null : describeReply(message)
-  // 安全拒绝：已下发的思考与正文按协议丢弃，只显示模板答复。
+  // 安全拒绝：正文已保留，用户可编辑后继续生成；未编辑的拒绝仍禁止续写。
   const refused = message.stopReason === 'refusal'
-  const answer = refused ? null : view.answer
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const answer = view.answer
+  const canEdit = !streaming && !busy && getReplyText(message).trim().length > 0
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current
+    if (editing && textarea) {
+      textarea.style.height = 'auto'
+      textarea.style.height = `${Math.min(textarea.scrollHeight, 240)}px`
+    }
+  }, [editing, draft])
+  const saveEdit = () => {
+    if (!editAssistantReply(sessionId, message.id, draft)) {
+      return
+    }
+    stopReadAloud()
+    setEditing(false)
+  }
   const responseText = [answer?.text, notice?.presentation === 'response' ? notice.text : null]
     .filter(Boolean)
     .join('\n\n')
@@ -58,15 +80,45 @@ export const AssistantMessage = memo(function AssistantMessage({
   const summaryEntry = `${message.id}-summary`
   return (
     <div className={styles.message}>
-      {refused ? null : (
-        <ReplyArea
-          message={message}
-          view={view}
-          streaming={streaming}
-          hasResponse={!!responseText}
-        />
-      )}
-      {answer ? (
+      <ReplyArea
+        message={message}
+        view={view}
+        streaming={streaming}
+        hasResponse={!!responseText}
+      />
+      {editing ? (
+        <div className={styles.editor}>
+          <textarea
+            ref={textareaRef}
+            className={styles.editorTextarea}
+            aria-label={t('assistantEdit')}
+            autoFocus
+            rows={2}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) {
+                return
+              }
+              if (event.key === 'Escape') {
+                setEditing(false)
+              } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault()
+                saveEdit()
+              }
+            }}
+          />
+          {refused ? <div className={styles.editHint}>{t('refusalEditHint')}</div> : null}
+          <div className={styles.editorActions}>
+            <Button size="s" variant="outlined" onClick={() => setEditing(false)}>
+              {t('assistantEditCancel')}
+            </Button>
+            <Button size="s" disabled={!draft.trim()} onClick={saveEdit}>
+              {t('assistantEditSave')}
+            </Button>
+          </div>
+        </div>
+      ) : answer ? (
         <Markdown
           className="ds-assistant-message-main-content"
           content={answer.markdown}
@@ -147,10 +199,20 @@ export const AssistantMessage = memo(function AssistantMessage({
               <ReadAloudButton messageId={message.id} text={responseText} />
             ) : null}
             <IconButton
+              icon={<IconEditOutline16 />}
+              tooltip={t('assistantEdit')}
+              tooltipPlacement="bottom"
+              disabled={!canEdit}
+              onClick={() => {
+                setDraft(getReplyText(message))
+                setEditing(true)
+              }}
+            />
+            <IconButton
               icon={<IconRefreshOutline16 />}
               tooltip={t('regenerate')}
               tooltipPlacement="bottom"
-              disabled={busy || refused}
+              disabled={busy || (refused && !message.edited)}
               onClick={() => {
                 stopReadAloud()
                 regenerateReply(sessionId, message.id)

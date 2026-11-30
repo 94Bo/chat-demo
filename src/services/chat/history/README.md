@@ -1,5 +1,14 @@
 # 历史导入导出
 
+> **补充变更说明**：下面正文是基准项目（原始 chat-demo）的原有内容，未作改动。本文件在此基础上所做的全部增强与修补，都集中列在下面，方便对照查看：
+>
+> - **归档结构 · 附件条目**：`_files/...` 条目的说明由“全部图片原件”改为“附件原件（compat 仅图片；extended 含文档）”。
+> - **归档结构 · 匹配语义**：导入顺序说明里的“该会话图片”改为“该会话附件”；“图片按 `FILE.export_path` 匹配”改为“附件按 `FILE.export_path` 匹配；`FILE.is_image` 只用来标识身份”。
+> - **新增段落 · 导出范围分两档**：新增 `OriginalScope` 说明——`compat` 用 `images`，只写入图片原件和非空 `export_path`，与官方导出语义一致，可被官方网页版直接导入；`extended` 用 `attachments`，图片和文档都带原件。
+> - **导入与替换 · 第 2 步**：“读取图片原件”扩展为“按 `export_path` 读取附件原件（图片与文档）”，并回填 MIME；去重单位由“图片”改为“原件”；字节识别明确为 JPEG / PNG / GIF / WebP / BMP / TIFF / AVIF / PDF；无法识别时，由“仍按图片处理”改为“MIME 为空串，身份以 `is_image` 为准”。
+> - **消息树 · 缺后缀图片**：新增“文件名缺扩展名的图片会补 `.jpg`，供按后缀判定预览类型”。
+> - **导出范围 · 表述**：“非图片附件原件”改为“没有本地原件的附件”。
+
 chat-demo 使用 `export_format_version: 3` 的历史会话 ZIP，导出文件名为 `deepseek_data-日期.zip`。字段定义见 [format.ts](./format.ts)，实际校验规则见 [schema.ts](./schema.ts)。
 
 ## 归档结构

@@ -31,6 +31,10 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
     if (kind === 'network') {
       return { text: translate('commonNetworkErrorToast') }
     }
+    // 连接在 message_stop 之前关闭：本轮内容不完整，必须显式说明，不能静默结束。
+    if (kind === 'interrupted') {
+      return { text: message || translate('replyInterrupted') }
+    }
     switch (classifyStatus(status)) {
       case 'unauthorized':
         return { text: translate('replyInvalidApiKey'), action: 'apiKey' }
@@ -50,8 +54,11 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
     return { text: template }
   }
   if (reply.stopReason === 'refusal') {
-    // 导入的拒绝回复优先展示归档中的模板，普通正文仍不可展示。
-    return { text: template || translate('replyRefused'), presentation: 'response' }
+    // 已保留的拒绝正文照常展示，只在下方给出提示；没有正文时用归档模板兜底。
+    if (!reply.blocks.some((block) => block.type === 'text' && !block.isTemplate && block.text.trim())) {
+      return { text: template || translate('replyRefused'), presentation: 'response' }
+    }
+    return { text: translate('replyRefusalNotice') }
   }
   if (template) {
     return { text: template, presentation: 'response' }
